@@ -639,95 +639,99 @@ function parseMidiFile (buffer) {
   const u32 = (o) => view.getUint32 (o);
   const u16 = (o) => view.getUint16 (o);
 
-  if (u32 (0) !== 0x4d546864) return null;   // 'MThd'
+  if (view.byteLength < 14 || u32 (0) !== 0x4d546864) return null;   // 'MThd'
   const headLength = u32 (4);
   const numTracks = u16 (8 + 2);
   const timeFormat = u16 (8 + 4);
   if (timeFormat === 0 || (timeFormat & 0x8000) !== 0)
-    return null;                             // SMPTE: no beat count to follow
+    return { notes: [], ticksPerBeat: 0 };   // SMPTE: no beat count to follow
   const ticksPerBeat = timeFormat;
 
-  const events = [];
+  // The track that sits lowest, on a tie the busier one (MidiImport::collectNotes)
+  let best = [], bestAverage = Infinity;
   let offset = 8 + headLength;
   for (let t = 0; t < numTracks; ++t) {
-    if (offset + 8 > view.byteLength || u32 (offset) !== 0x4d54726b) return null;
     const trackEnd = offset + 8 + u32 (offset + 4);
-    let pos = offset + 8;
-    let tick = 0, running = 0, lastTick = 0;
-    const held = new Map();
-
-    while (pos < trackEnd) {
-      let delta = 0, byte = 0;
-      do {
-        if (pos >= trackEnd) return null;
-        byte = view.getUint8 (pos++);
-        delta = (delta << 7) | (byte & 0x7f);
-      } while (byte & 0x80);
-      tick += delta;
-
-      let status = view.getUint8 (pos);
-      if (status < 0x80) {
-        if (running === 0) return null;
-        status = running;
-      } else {
-        pos++;
-        if (status < 0xf0) running = status;
-      }
-
-      if (status === 0xff || status === 0xf0 || status === 0xf7) {
-        if (status === 0xff) pos++;          // a meta event's type
-        let length = 0;
-        do {
-          if (pos >= trackEnd) return null;
-          byte = view.getUint8 (pos++);
-          length = (length << 7) | (byte & 0x7f);
-        } while (byte & 0x80);
-        pos += length;
-        continue;
-      }
-
-      const kind = status & 0xf0;
-      const channel = (status & 0x0f) + 1;
-      const midi = view.getUint8 (pos++);
-
-      if (kind === 0x90) {
-        const velocity = view.getUint8 (pos++);
-        if (channel !== 10) {
-          if (velocity !== 0) {
-            if (! held.has (midi)) held.set (midi, []);
-            held.get (midi).push ({ onset: tick, velocity });
-          } else {
-            const stack = held.get (midi);
-            if (stack !== undefined && stack.length > 0) {
-              const note = stack.shift();
-              events.push ({ midi, onsetTick: note.onset, keyUpTick: tick, velocity: note.velocity });
-            }
-          }
-          lastTick = Math.max (lastTick, tick);
-        }
-      } else if (kind === 0x80) {
-        const stack = held.get (midi);
-        if (stack !== undefined && stack.length > 0 && channel !== 10) {
-          const note = stack.shift();
-          events.push ({ midi, onsetTick: note.onset, keyUpTick: tick, velocity: note.velocity });
-        }
-        pos += 1;
-        lastTick = Math.max (lastTick, tick);
-      } else if (kind === 0xc0 || kind === 0xd0) {
-        pos += 0;
-      } else {
-        pos += 1;
+    if (trackEnd > view.byteLength) return null;
+    if (u32 (offset) === 0x4d54726b) {        // 'MTrk', other chunks are skipped
+      const notes = parseMidiTrack (view, offset + 8, trackEnd);
+      const average = notes.reduce ((sum, note) => sum + note.midi, 0) / notes.length;
+      if (average < bestAverage || (average === bestAverage && notes.length > best.length)) {
+        bestAverage = average;
+        best = notes;
       }
     }
-
-    // A note the file never released runs to the end of its own track.
-    for (const [midi, stack] of held)
-      for (const note of stack)
-        events.push ({ midi, onsetTick: note.onset, keyUpTick: lastTick, velocity: note.velocity });
     offset = trackEnd;
   }
 
-  return { notes: events, ticksPerBeat };
+  return { notes: best, ticksPerBeat };
+}
+
+/** The notes of one track (MidiImport::collectTrack). Throws a RangeError if the
+    track is damaged. */
+function parseMidiTrack (view, pos, trackEnd) {
+  const notes = [], held = new Map();         // by channel and pitch
+  let tick = 0, running = 0;
+
+  const next = () => {
+    if (pos >= trackEnd) throw new RangeError ('the track ends too early');
+    return view.getUint8 (pos++);
+  };
+  const nextLength = () => {                  // a variable length has four bytes at most
+    let value = 0;
+    for (let i = 0; i < 4; ++i) {
+      const byte = next();
+      value = (value << 7) | (byte & 0x7f);
+      if (byte < 0x80) return value;
+    }
+    throw new RangeError ('a variable length is too long');
+  };
+  const release = (key, byKeyDown) => {
+    const note = held.get (key);
+    // JUCE sorts a key-up before a key-down of the same tick: it can't end that one
+    if (note === undefined || (note.onsetTick === tick && ! byKeyDown)) return;
+    note.keyUpTick = tick;
+    held.delete (key);
+  };
+
+  while (pos < trackEnd) {
+    tick += nextLength();
+
+    let status = next();
+    if (status < 0x80) {
+      if (running === 0) throw new RangeError ('data without a status');
+      status = running;
+      pos--;
+    } else if (status < 0xf0)
+      running = status;
+
+    if (status >= 0xf0) {
+      if (status === 0xff) next();            // a meta event's type
+      const length = nextLength();
+      if (length > trackEnd - pos) throw new RangeError ('an event is longer than its track');
+      pos += length;
+      continue;
+    }
+
+    const kind = status & 0xf0, channel = (status & 0x0f) + 1;
+    const midi = next() & 0x7f;
+    const velocity = kind === 0xc0 || kind === 0xd0 ? 0 : next() & 0x7f;
+    if (channel === 10 || (kind !== 0x90 && kind !== 0x80))
+      continue;
+
+    const key = channel * 128 + midi, isKeyDown = kind === 0x90 && velocity !== 0;
+    release (key, isKeyDown);                 // a second key-down ends the first note
+    if (isKeyDown) {
+      const note = { midi, onsetTick: tick, keyUpTick: -1, velocity };
+      notes.push (note);
+      held.set (key, note);
+    }
+  }
+
+  // A note the file never released runs to the end of its own track.
+  for (const note of notes)
+    if (note.keyUpTick < 0) note.keyUpTick = tick;
+  return notes;
 }
 
 /** The nearest degree of the sequence's own scale (MidiImport::nearestDegree):
@@ -745,10 +749,20 @@ function nearestDegree (offsets, semitones) {
   return best;
 }
 
-function importMidi (buffer) {
-  const file = parseMidiFile (buffer);
-  if (! file || file.ticksPerBeat <= 0 || file.notes.length === 0)
-    return false;
+function importMidi (buffer, name = 'The file') {
+  let file = null;
+  try { file = parseMidiFile (buffer); } catch (error) {}   // a damaged track
+
+  // The native editor's words (MidiImport::readFile)
+  const refuse = (reason) => { showCard ('Import MIDI', name + ' ' + reason); return false; };
+  if (buffer.byteLength === 0)
+    return refuse ('is empty.');
+  if (! file)
+    return refuse ('is not a standard MIDI file, or it is damaged.');
+  if (file.ticksPerBeat <= 0)
+    return refuse ('counts time in frames, not beats, so it has no grid to follow.');
+  if (file.notes.length === 0)
+    return refuse ('holds no pitched notes - only drum hits or track metadata.');
 
   const stepBeats = stepLengthBeats();
   if (stepBeats <= 0)
@@ -902,10 +916,9 @@ function chooseMidiFile () {
     const chosen = picker.files && picker.files[0];
     if (! chosen) return;
     chosen.arrayBuffer().then ((buf) => {
-      if (importMidi (buf)) {
+      if (importMidi (buf, chosen.name))
         sendSequence();
-        draw();
-      }
+      draw();
     });
   };
   picker.click();
@@ -2647,10 +2660,10 @@ const MANUAL_SECTIONS = [
       + 'The SEQ button: off, the plugin behaves as a plain instrument and the internal '
       + 'sequencer stands down; on, the grid plays as usual.' },
   { ru: 'Пресеты', en: 'Presets', role: 'Gate',
-    ruText: '102 фабричные программы в меню по клику правым на поле имени. «Save current '
+    ruText: 'Фабричные программы — в меню по клику правым на поле имени. «Save current '
       + 'settings as preset…» пишет пресет в память страницы; пользовательские пресеты '
       + 'удаляются оттуда же правым кликом по строке. ←/→ листают банк.',
-    enText: '102 factory programs in the menu opened on the preset field. "Save current '
+    enText: 'The factory programs are in the menu opened on the preset field. "Save current '
       + 'settings as preset…" stores a preset in the page\'s own storage; user presets are '
       + 'deleted from the same menu with a right click on the row. Left and right arrows '
       + 'page through the bank.' },
