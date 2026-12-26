@@ -640,9 +640,9 @@ function parseMidiFile (buffer) {
   const u16 = (o) => view.getUint16 (o);
 
   if (u32 (0) !== 0x4d546864) return null;   // 'MThd'
-  const headLength = u32 (8) + 8;
-  const numTracks = u16 (8 + 6);
-  const timeFormat = u16 (8 + 8);
+  const headLength = u32 (4);
+  const numTracks = u16 (8 + 2);
+  const timeFormat = u16 (8 + 4);
   if (timeFormat === 0 || (timeFormat & 0x8000) !== 0)
     return null;                             // SMPTE: no beat count to follow
   const ticksPerBeat = timeFormat;
@@ -675,7 +675,7 @@ function parseMidiFile (buffer) {
       }
 
       if (status === 0xff || status === 0xf0 || status === 0xf7) {
-        pos++;
+        if (status === 0xff) pos++;          // a meta event's type
         let length = 0;
         do {
           if (pos >= trackEnd) return null;
@@ -816,8 +816,8 @@ function importMidi (buffer) {
 
 /** How long one step runs, in quarter beats: the clock divider in play. */
 function stepLengthBeats () {
-  const div = Math.round (state.params.ClockDiv || 0);
-  return div <= 0 ? 0.25 : 0.25 * div;
+  // kClockDivisionSteps in ProcessorCore.cpp, in sixteenths
+  return 0.25 * [4, 8 / 3, 2, 4 / 3, 1, 2 / 3][Math.min (5, Math.max (0, Math.round (state.params.ClockDiv ?? 4)))];
 }
 
 // The MIDI writer mirrors Source/dsp/MidiExport.h: one loop, 480 ticks to the
@@ -2236,6 +2236,18 @@ function loadUserPreset (name) {
   send ({ t: 'presetText', json: text });
 }
 
+/** Runs the action at once, or after a question if the bank has that name. */
+function unlessPresetExists (name, action) {
+  if (! Object.hasOwn (readUserStore(), name)) {
+    action();
+    return;
+  }
+  askBox = { kind: 'confirm', title: 'Replace preset',
+             message: 'Replace the user preset "' + name + '"?', value: '', hover: 0,
+             buttons: [ { label: 'Replace', result: true, action },
+                        { label: 'Cancel', result: false } ] };
+}
+
 function deleteUserPreset (name) {
   const store = readUserStore();
   delete store[name];
@@ -2442,7 +2454,7 @@ function promptSavePreset () {
              buttons: [ { label: 'OK', result: true, action: (value) => {
                const name = String (value).trim();
                if (name !== '')
-                 saveUserPreset (name);
+                 unlessPresetExists (name, () => saveUserPreset (name));
              } },
              { label: 'Cancel', result: false } ] };
 }
@@ -3009,17 +3021,19 @@ function editPresetName () {
     const name = value.trim ();
     if (name === '' || name === initial)
       return;
-    if (loadedUser !== null && loadedUser !== name && ! bankDirty) {
-      const store = readUserStore ();
-      const text = store[loadedUser];
-      delete store[loadedUser];
-      store[name] = text.replace (/"name":"[^"]*"/, '"name":' + JSON.stringify (name));
-      writeUserStore (store);
-      loadedUser = name;
-      send ({ t: 'presetText', json: store[name] });
-      return;
-    }
-    saveUserPreset (name);
+    unlessPresetExists (name, () => {
+      if (loadedUser !== null && loadedUser !== name && ! bankDirty) {
+        const store = readUserStore ();
+        const text = store[loadedUser];
+        delete store[loadedUser];
+        store[name] = JSON.stringify ({ ...JSON.parse (text), name });
+        writeUserStore (store);
+        loadedUser = name;
+        send ({ t: 'presetText', json: store[name] });
+        return;
+      }
+      saveUserPreset (name);
+    });
   });
 }
 
