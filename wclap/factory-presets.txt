@@ -1,0 +1,13 @@
+# The factory presets in Plugin Circuit's bundle: the author's own. The others in presets/ carry patterns taken from
+# commercial sample packs, other people's sound banks, records and acidtabs.com, without a licence we could verify.
+00-init.json
+17-psy-roll-deep.json
+18-psy-wheel.json
+19-psy-roll-32.json
+20-psy-full-on.json
+21-psy-walk-bass.json
+22-psy-fan.json
+23-psy-morning.json
+24-psy-stairs.json
+25-psy-tank.json
+26-psy-fractal.json

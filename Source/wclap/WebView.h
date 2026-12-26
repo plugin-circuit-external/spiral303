@@ -3,9 +3,11 @@
 #include <clap/clap.h>
 #include <clap/ext/draft/webview.h>
 
-#include <mutex>
+#include <atomic>
 #include <string>
 #include <vector>
+
+#include "ParamTable.h"
 
 namespace spiral303
 {
@@ -88,8 +90,11 @@ namespace spiral303
         /** Sends the list of the factory presets, for the preset menu. */
         void sendPresetList();
 
+        /** The host has loaded a session: an open page draws it. */
+        void stateLoaded();
+
         /** The host changed this parameter: the page's knob has to follow at the
-            next meter tick. */
+            next meter tick. For the audio thread too: it sets a flag. */
         void noteParamFromHost (int index);
 
         /** Tells the host which parameter the pointer is over, so that the host
@@ -103,8 +108,8 @@ namespace spiral303
         std::string staticsBlock();
         std::string curveBlock();
 
-        /** The host only comes for the queued changes when it processes, so if it
-            stands still it has to be asked. */
+        /** The host only comes for the queued changes when it processes, and with
+            its audio stopped only if it is asked. */
         void askHostForFlush();
 
         ClapPlugin& plugin;
@@ -115,7 +120,8 @@ namespace spiral303
         bool created = false;
         std::string lastMessage;
 
-        std::mutex hostParamLock;
-        std::vector<int> hostParamDirty;
+        std::string userPresets;    // the page's own bank, for a page that has no storage
+
+        std::atomic<bool> hostParamDirty[kParamCount] {};
     };
 }

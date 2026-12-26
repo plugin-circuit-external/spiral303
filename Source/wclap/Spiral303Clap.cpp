@@ -47,6 +47,12 @@ namespace spiral303
         &ClapPlugin::ext_audio_ports_get
     };
 
+    const clap_plugin_note_ports_t ClapPlugin::kNotePorts
+    {
+        &ClapPlugin::ext_note_ports_count,
+        &ClapPlugin::ext_note_ports_get
+    };
+
     const clap_plugin_params_t ClapPlugin::kParams
     {
         &ClapPlugin::ext_params_count,
@@ -134,9 +140,10 @@ namespace spiral303
         delete this;
     }
 
-    bool ClapPlugin::activate (double sampleRate, uint32_t, uint32_t)
+    bool ClapPlugin::activate (double sampleRate, uint32_t, uint32_t maxFrames)
     {
-        processor.prepare (sampleRate);
+        processor.prepare (sampleRate, static_cast<int> (maxFrames));
+        blockMidi.ensureSize (2048);
         processor.reset();
         return true;
     }
@@ -152,7 +159,6 @@ namespace spiral303
 
     void ClapPlugin::stopProcessing()
     {
-        transportRolling.store (false, std::memory_order_relaxed);
     }
 
     void ClapPlugin::reset()
@@ -248,16 +254,14 @@ namespace spiral303
         if (out == nullptr || out->try_push == nullptr)
             return;
 
-        for (;;)
+        // The audio thread comes here with every block: it never waits for the page.
+        const std::unique_lock<std::mutex> lock (outLock, std::try_to_lock);
+        if (! lock.owns_lock())
+            return;
+
+        while (outRead != outWrite)
         {
-            OutEvent ev {};
-            {
-                const std::lock_guard<std::mutex> lock (outLock);
-                if (outRead == outWrite)
-                    return;
-                ev = outEvents[outRead % static_cast<uint32_t> (kOutEventCapacity)];
-                ++outRead;
-            }
+            const OutEvent ev = outEvents[outRead % static_cast<uint32_t> (kOutEventCapacity)];
 
             clap_event_param_value_t value {};
             clap_event_param_gesture_t gesture {};
@@ -287,13 +291,11 @@ namespace spiral303
                 header = &gesture.header;
             }
 
+            // The host's queue is full: keep this one for the next drain.
             if (! out->try_push (out, header))
-            {
-                // The host's queue is full: keep this one for the next drain.
-                const std::lock_guard<std::mutex> lock (outLock);
-                --outRead;
                 return;
-            }
+
+            ++outRead;
         }
     }
 
@@ -322,6 +324,8 @@ namespace spiral303
 
         if (std::strcmp (id, CLAP_EXT_AUDIO_PORTS) == 0)
             return &kAudioPorts;
+        if (std::strcmp (id, CLAP_EXT_NOTE_PORTS) == 0)
+            return &kNotePorts;
         if (std::strcmp (id, CLAP_EXT_PARAMS) == 0)
             return &kParams;
         if (std::strcmp (id, CLAP_EXT_STATE) == 0)
@@ -337,26 +341,45 @@ namespace spiral303
     //==============================================================================
     uint32_t CLAP_ABI ClapPlugin::ext_audio_ports_count (const clap_plugin*, bool isInput)
     {
-        // One note input, one stereo output.
-        return isInput ? 1u : 1u;
+        // One stereo output. The notes have a port of their own kind.
+        return isInput ? 0u : 1u;
     }
 
     bool CLAP_ABI ClapPlugin::ext_audio_ports_get (const clap_plugin*, uint32_t index, bool isInput,
                                                    clap_audio_port_info_t* info)
     {
-        if (index != 0 || info == nullptr)
+        if (index != 0 || isInput || info == nullptr)
             return false;
 
         std::memset (info, 0, sizeof (*info));
-        info->id = isInput ? 1u : 2u;
+        info->id = 2u;
         info->flags = CLAP_AUDIO_PORT_IS_MAIN;
-        info->channel_count = isInput ? 1u : 2u;
-        info->port_type = isInput ? CLAP_PORT_MONO : CLAP_PORT_STEREO;
+        info->channel_count = 2u;
+        info->port_type = CLAP_PORT_STEREO;
+        info->in_place_pair = CLAP_INVALID_ID;
+        std::snprintf (info->name, CLAP_NAME_SIZE, "Out");
 
-        if (isInput)
-            std::snprintf (info->name, CLAP_NAME_SIZE, "Notes In");
-        else
-            std::snprintf (info->name, CLAP_NAME_SIZE, "Out");
+        return true;
+    }
+
+    //==============================================================================
+    uint32_t CLAP_ABI ClapPlugin::ext_note_ports_count (const clap_plugin*, bool isInput)
+    {
+        return isInput ? 1u : 0u;
+    }
+
+    bool CLAP_ABI ClapPlugin::ext_note_ports_get (const clap_plugin*, uint32_t index, bool isInput,
+                                                  clap_note_port_info_t* info)
+    {
+        if (index != 0 || ! isInput || info == nullptr)
+            return false;
+
+        std::memset (info, 0, sizeof (*info));
+        info->id = 1u;
+        info->supported_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI;
+        // MIDI carries the controllers of the MIDI map as well.
+        info->preferred_dialect = CLAP_NOTE_DIALECT_MIDI;
+        std::snprintf (info->name, CLAP_NAME_SIZE, "Notes In");
 
         return true;
     }
@@ -399,7 +422,7 @@ namespace spiral303
         if (index < 0)
             return false;
 
-        *value = static_cast<double> (self (plugin)->processor.paramValue (index));
+        *value = static_cast<double> (self (plugin)->processor.uiParamValue (index));
         return true;
     }
 
@@ -540,7 +563,17 @@ namespace spiral303
         if (bytes.empty())
             return false;
 
-        return self (plugin)->processor.setState (bytes.data(), bytes.size());
+        auto* me = self (plugin);
+        if (! me->processor.setState (bytes.data(), bytes.size()))
+            return false;
+
+        // The host reads the new values, and an open page draws them.
+        if (me->hostParams_ != nullptr && me->hostParams_->rescan != nullptr)
+            me->hostParams_->rescan (me->host, CLAP_PARAM_RESCAN_VALUES);
+        if (auto* web = me->webViewPtr())
+            web->stateLoaded();
+
+        return true;
     }
 
     //==============================================================================
@@ -550,7 +583,8 @@ namespace spiral303
             return CLAP_PROCESS_ERROR;
 
         // The events: notes, controllers, parameter changes and the transport.
-        juce::MidiBuffer midi;
+        auto& midi = blockMidi;
+        midi.clear();
 
         HostTransport transport;
         readTransport (proc->transport, transport);
@@ -633,8 +667,6 @@ namespace spiral303
         float* channels[2] { nullptr, nullptr };
         for (int i = 0; i < numChannels && i < 2; ++i)
             channels[i] = output.data32[i];
-
-        transportRolling.store (transport.playing, std::memory_order_relaxed);
 
         processor.process (channels, numChannels, numSamples, midi, &transport);
 

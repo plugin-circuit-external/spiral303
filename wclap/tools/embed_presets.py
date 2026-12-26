@@ -5,7 +5,9 @@ The native build gets the presets from JUCE's binary data; the wasm build has
 no such facility, so the same files are turned into a header here. The files
 are the ones in presets/ - the format is untouched.
 
-    python3 embed_presets.py <presets-dir> <output-header>
+    python3 embed_presets.py <presets-dir> <output-header> [<list>]
+
+The list names the only files to embed, one per line, '#' starts a comment.
 """
 
 import json
@@ -36,7 +38,7 @@ def c_string(text: str, indent: str = "                ") -> str:
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         print(__doc__, file=sys.stderr)
         return 2
 
@@ -44,6 +46,14 @@ def main() -> int:
     output = pathlib.Path(sys.argv[2])
 
     files = sorted(presets_dir.glob("*.json"))
+    if len(sys.argv) == 4:
+        lines = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8").splitlines()
+        wanted = {line.split("#")[0].strip() for line in lines} - {""}
+        missing = wanted - {path.name for path in files}
+        if missing:
+            print(f"not in {presets_dir}: {', '.join(sorted(missing))}", file=sys.stderr)
+            return 1
+        files = [path for path in files if path.name in wanted]
     if not files:
         print(f"no presets found in {presets_dir}", file=sys.stderr)
         return 1

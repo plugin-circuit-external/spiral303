@@ -53,10 +53,6 @@ namespace spiral303
         void queueGestureFromPage (int index, bool begin);
         void queueAllParamsFromPage();
 
-        /** False when the host is not rolling: then it is not inside process()
-            either, and has to be asked to come and take the queue. */
-        bool transportIsRolling() const { return transportRolling.load (std::memory_order_relaxed); }
-
         /** The page changed something the host has to save again. */
         void markHostDirty()
         {
@@ -76,6 +72,9 @@ namespace spiral303
         static uint32_t CLAP_ABI ext_audio_ports_count (const clap_plugin* plugin, bool isInput);
         static bool CLAP_ABI ext_audio_ports_get (const clap_plugin* plugin, uint32_t index, bool isInput,
                                                   clap_audio_port_info_t* info);
+        static uint32_t CLAP_ABI ext_note_ports_count (const clap_plugin* plugin, bool isInput);
+        static bool CLAP_ABI ext_note_ports_get (const clap_plugin* plugin, uint32_t index, bool isInput,
+                                                 clap_note_port_info_t* info);
         static uint32_t CLAP_ABI ext_params_count (const clap_plugin* plugin);
         static bool CLAP_ABI ext_params_info (const clap_plugin* plugin, uint32_t index,
                                               clap_param_info_t* info);
@@ -104,17 +103,20 @@ namespace spiral303
         ProcessorCore processor;
         std::unique_ptr<WebView> webViewOwner;
 
+        juce::MidiBuffer blockMidi;     // the block's notes, its memory taken in activate()
+
         // The page's parameter changes, waiting for the host to come and take
-        // them. A ring, because the page writes while the audio thread reads.
+        // them. A ring, because the page writes while the audio thread reads. The
+        // audio thread only tries the lock, and comes back with the next block.
         static constexpr int kOutEventCapacity = 256;
         OutEvent outEvents[kOutEventCapacity] {};
         uint32_t outRead = 0;
         uint32_t outWrite = 0;
         bool gestureOpen[kParamCount] {};
         std::mutex outLock;
-        std::atomic<bool> transportRolling { false };
 
         static const clap_plugin_audio_ports_t kAudioPorts;
+        static const clap_plugin_note_ports_t kNotePorts;
         static const clap_plugin_params_t kParams;
         static const clap_plugin_state_t kState;
         static const clap_plugin_webview_t kWebview;

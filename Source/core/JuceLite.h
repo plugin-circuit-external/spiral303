@@ -306,10 +306,19 @@ namespace juce
             setSize (numChannels, numSamples);
         }
 
-        void setSize (int numChannels, int numSamples)
+        void setSize (int numChannels, int numSamples, bool keepExistingContent = false,
+                      bool clearExtraSpace = false, bool avoidReallocating = false)
         {
+            (void) keepExistingContent;
+            (void) clearExtraSpace;
             channels = std::max (0, numChannels);
             samples = std::max (0, numSamples);
+
+            // The audio thread's way: a block that fits takes the memory that is there.
+            if (avoidReallocating && data.size() >= (size_t) channels
+                && (channels == 0 || data[0].size() >= (size_t) samples))
+                return;
+
             data.assign ((size_t) channels, std::vector<SampleType> ((size_t) samples, (SampleType) 0));
         }
 
@@ -328,8 +337,8 @@ namespace juce
 
         void clear()
         {
-            for (auto& channel : data)
-                std::fill (channel.begin(), channel.end(), (SampleType) 0);
+            for (int channel = 0; channel < channels; ++channel)
+                std::fill_n (data[(size_t) channel].begin(), samples, (SampleType) 0);
         }
 
     private:
@@ -456,6 +465,7 @@ namespace juce
         MidiBuffer() = default;
 
         void clear() { events.clear(); }
+        void ensureSize (size_t minimumEvents) { events.reserve (minimumEvents); }
 
         void addEvent (const MidiMessage& message, int samplePosition)
         {

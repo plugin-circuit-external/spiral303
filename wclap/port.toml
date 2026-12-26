@@ -1,0 +1,10 @@
+title = "Spiral303"
+description = "Acid bass synthesizer with eight filter models, one of them a vowel filter, a step sequencer and a gate wheel"
+authors = ["Spiralfractal"]
+license = "GPL-3.0-only"
+homepage = "https://github.com/Spiralfractalplugins/spiral303"
+
+[upstream]
+repository = "https://github.com/Spiralfractalplugins/spiral303"
+commit = "a46b047a03ab18e62161f65a2a62d090919f4355"
+changes = "Built from the author's own WebAssembly version, with threads, no locks or allocations on the audio thread, a note port, and only the 11 factory presets that are the author's own."

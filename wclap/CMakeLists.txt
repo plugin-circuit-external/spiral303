@@ -33,7 +33,16 @@ endif()
 get_filename_component(SPIRAL303_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 
 # The CLAP headers: the ones vendored with clap-juce-extensions.
-set(CLAP_INCLUDE_DIR "${SPIRAL303_ROOT}/vendor/clap-juce-extensions/clap-libs/clap/include")
+# Plugin Circuit's kit (-DCIRCUIT_FORGE=...) brings its own, with the threaded toolchain and the exports every host expects.
+if(CIRCUIT_FORGE)
+    enable_language(ASM)
+    set(CIRCUIT_FORGE_EXCEPTIONS OFF CACHE BOOL "Nothing here throws")
+    include("${CIRCUIT_FORGE}/cmake/circuit-forge.cmake")
+    set(CLAP_INCLUDE_DIR "${CIRCUIT_FORGE_CLAP}")
+    set(PRESET_LIST "${CMAKE_CURRENT_SOURCE_DIR}/factory-presets.txt") # those that are the author's own
+else()
+    set(CLAP_INCLUDE_DIR "${SPIRAL303_ROOT}/vendor/clap-juce-extensions/clap-libs/clap/include")
+endif()
 if(NOT EXISTS "${CLAP_INCLUDE_DIR}/clap/clap.h")
     message(FATAL_ERROR
         "The CLAP headers are not in vendor/clap-juce-extensions.\n"
@@ -58,8 +67,8 @@ set(PRESET_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/FactoryPresetData.h")
 add_custom_command(
     OUTPUT "${PRESET_HEADER}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_presets.py"
-            "${SPIRAL303_ROOT}/presets" "${PRESET_HEADER}"
-    DEPENDS ${spiral303_presets} "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_presets.py"
+            "${SPIRAL303_ROOT}/presets" "${PRESET_HEADER}" ${PRESET_LIST}
+    DEPENDS ${spiral303_presets} ${PRESET_LIST} "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_presets.py"
     COMMENT "Embedding the factory presets into the module"
     VERBATIM
 )
@@ -106,6 +115,15 @@ target_compile_definitions(Spiral303_wclap PRIVATE
 )
 
 target_compile_options(Spiral303_wclap PRIVATE -O3 -fno-exceptions -msimd128)
+
+if(CIRCUIT_FORGE)
+    circuit_forge_module(Spiral303_wclap BUNDLE "${CMAKE_CURRENT_BINARY_DIR}/spiral303.wclap")
+    add_custom_command(TARGET Spiral303_wclap POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${spiral303_web_files} "${SPIRAL303_ROOT}/LICENSE"
+                "${CMAKE_CURRENT_BINARY_DIR}/spiral303.wclap"
+        VERBATIM)
+    return()
+endif()
 
 # The WebCLAP rules: a reactor module that exports the entry point, the
 # allocator and a growable function table, with a memory that can grow to 2 GB.

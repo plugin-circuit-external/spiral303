@@ -478,21 +478,19 @@ namespace spiral303
         if (index < 0 || index >= paramCount())
             return;
 
-        const std::lock_guard<std::mutex> lock (hostParamLock);
-        for (const int dirty : hostParamDirty)
-            if (dirty == index)
-                return;
+        hostParamDirty[index].store (true, std::memory_order_release);
+    }
 
-        hostParamDirty.push_back (index);
+    void WebView::stateLoaded()
+    {
+        if (created)
+            sendPresetEcho();
     }
 
     void WebView::askHostForFlush()
     {
-        // While the host rolls, its next process() call takes the queue with it.
-        // Standing still, it comes only if asked.
-        if (plugin.transportIsRolling())
-            return;
-
+        // While the host processes, its next call takes the queue with it. Whether
+        // it still does is not ours to know, and asking costs nothing.
         const auto* params = plugin.hostParams();
         if (params != nullptr && params->request_flush != nullptr)
             params->request_flush (host);
@@ -513,10 +511,9 @@ namespace spiral303
         json += ",\"tempo\":" + numberToText (core.tempoBpm());
 
         std::vector<int> dirty;
-        {
-            const std::lock_guard<std::mutex> lock (hostParamLock);
-            dirty.swap (hostParamDirty);
-        }
+        for (int i = 0; i < kParamCount; ++i)
+            if (hostParamDirty[i].exchange (false, std::memory_order_acq_rel))
+                dirty.push_back (i);
 
         if (! dirty.empty())
         {
@@ -607,7 +604,21 @@ namespace spiral303
             // The preset list first, so that the state is the last message: the
             // page draws the state as soon as it arrives.
             sendPresetList();
+            if (! userPresets.empty())
+                send ("{\"t\":\"userPresets\",\"json\":\"" + jsonEscape (userPresets) + "\"}");
             sendState();
+            return;
+        }
+
+        if (type->text == "userPresets")
+        {
+            // A page without storage of its own (a sandboxed frame, a private
+            // window) would lose the user's bank when it closes: it stays here as
+            // long as the plugin lives.
+            const auto* json = root.member ("json");
+            if (json != nullptr && json->isString())
+                userPresets = json->text;
+
             return;
         }
 

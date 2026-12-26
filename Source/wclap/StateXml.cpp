@@ -160,6 +160,10 @@ namespace spiral303
             return false;
 
         PluginState parsed;
+        // A session from before a parameter existed gets that parameter's default,
+        // as the native build's parameter tree does.
+        for (int i = 0; i < kParamCount; ++i)
+            parsed.values[i] = static_cast<float> (paramDef (i).defaultValue);
 
         // The root tag carries the pattern and the gate.
         const size_t rootStart = xml.find ('<');

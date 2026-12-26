@@ -39,7 +39,7 @@ namespace spiral303
     public:
         ProcessorCore();
 
-        void prepare (double sampleRate);
+        void prepare (double sampleRate, int maximumBlockSize = 4096);
         void reset();
 
         //==============================================================================
@@ -108,21 +108,23 @@ namespace spiral303
                               const HostTransport* transport);
         void syncCustomStateAudioThread();
 
-        mutable std::mutex paramLock;
-        float values[kParamCount] {};
-        float pendingValues[kParamCount] {};
+        // No lock: the audio thread reads these many times in every block.
+        std::atomic<float> values[kParamCount] {};
+        std::atomic<float> pendingValues[kParamCount] {};
         std::atomic<bool> pendingDirty { false };
 
-        mutable std::mutex stateLock;
+        mutable std::mutex stateLock;   // the audio thread only tries it
         Sequence sequenceCurrent;
         GatePattern gateCurrent;
         Sequence sequenceAudio;
-        std::shared_ptr<const GatePattern> gateAudio;
+        std::shared_ptr<GatePattern> gateAudio = std::make_shared<GatePattern>();
         std::atomic<bool> sequenceDirty { true };
         std::atomic<bool> gateDirty { true };
 
         std::string presetName;
         std::string note;
+
+        juce::AudioBuffer<float> workBuffer;    // sized in prepare()
 
         TbEngine engine;
         FatAnalog fatAnalog;

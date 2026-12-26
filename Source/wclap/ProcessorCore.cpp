@@ -26,17 +26,22 @@ namespace spiral303
     {
         for (int i = 0; i < kParamCount; ++i)
         {
-            values[i] = static_cast<float> (paramDef (i).defaultValue);
-            pendingValues[i] = values[i];
+            const auto value = static_cast<float> (paramDef (i).defaultValue);
+            values[i].store (value, std::memory_order_relaxed);
+            pendingValues[i].store (value, std::memory_order_relaxed);
         }
 
         sequenceCurrent = Sequence::decode (juce::String (defaultSequenceText()));
+        // Room for the longest pattern, so that the audio thread's copy never allocates.
+        sequenceAudio.steps.reserve (static_cast<size_t> (Sequence::kMaxSteps));
+        sequenceAudio.velocity.reserve (static_cast<size_t> (Sequence::kMaxSteps));
         sequenceAudio = sequenceCurrent;
-        tempoBpmValue.store (static_cast<double> (values[kBpm]), std::memory_order_relaxed);
+        tempoBpmValue.store (paramDef (kBpm).defaultValue, std::memory_order_relaxed);
     }
 
-    void ProcessorCore::prepare (double newSampleRate)
+    void ProcessorCore::prepare (double newSampleRate, int maximumBlockSize)
     {
+        workBuffer.setSize (2, maximumBlockSize);
         sampleRate = (newSampleRate > 1.0 && std::isfinite (newSampleRate)) ? newSampleRate : 48000.0;
         engine.prepare (sampleRate);
         fatAnalog.prepare (sampleRate, 2);
@@ -63,8 +68,7 @@ namespace spiral303
         if (index < 0 || index >= kParamCount)
             return;
 
-        const std::lock_guard<std::mutex> lock (paramLock);
-        pendingValues[index] = value;
+        pendingValues[index].store (value, std::memory_order_relaxed);
         pendingDirty.store (true, std::memory_order_release);
     }
 
@@ -73,19 +77,17 @@ namespace spiral303
         if (index < 0 || index >= kParamCount)
             return;
 
-        const std::lock_guard<std::mutex> lock (paramLock);
-        values[index] = value;
+        values[index].store (value, std::memory_order_relaxed);
         // The pending copy has to follow, or the next block would restore the
         // older value the interface left there and lose this one.
-        pendingValues[index] = value;
+        pendingValues[index].store (value, std::memory_order_relaxed);
     }
 
     float ProcessorCore::paramValue (int index) const    {
         if (index < 0 || index >= kParamCount)
             return 0.0f;
 
-        const std::lock_guard<std::mutex> lock (paramLock);
-        return values[index];
+        return values[index].load (std::memory_order_relaxed);
     }
 
     float ProcessorCore::uiParamValue (int index) const
@@ -93,8 +95,7 @@ namespace spiral303
         if (index < 0 || index >= kParamCount)
             return 0.0f;
 
-        const std::lock_guard<std::mutex> lock (paramLock);
-        return pendingValues[index];
+        return pendingValues[index].load (std::memory_order_relaxed);
     }
 
     //==============================================================================
@@ -157,11 +158,10 @@ namespace spiral303
     {
         PluginState state;
 
-        {
-            const std::lock_guard<std::mutex> lock (paramLock);
-            for (int i = 0; i < kParamCount; ++i)
-                state.values[i] = values[i];
-        }
+        // What the interface asked for last: with the audio stopped, no block has
+        // taken it over yet, and it has to be in the session all the same.
+        for (int i = 0; i < kParamCount; ++i)
+            state.values[i] = uiParamValue (i);
 
         {
             const std::lock_guard<std::mutex> lock (stateLock);
@@ -179,16 +179,16 @@ namespace spiral303
         if (! decodeState (data, size, state))
             return false;
 
+        for (int i = 0; i < kParamCount; ++i)
         {
-            const std::lock_guard<std::mutex> lock (paramLock);
-            for (int i = 0; i < kParamCount; ++i)
-            {
-                values[i] = state.values[i];
-                pendingValues[i] = state.values[i];
-            }
+            // A damaged file may hold anything: "nan" would silence the filter for good.
+            const auto& def = paramDef (i);
+            const auto value = std::isfinite (state.values[i])
+                                   ? juce::jlimit (static_cast<float> (def.minValue), static_cast<float> (def.maxValue), state.values[i])
+                                   : static_cast<float> (def.defaultValue);
+            setParamImmediate (i, value);
         }
-        pendingDirty.store (false, std::memory_order_release);
-        tempoBpmValue.store (static_cast<double> (state.values[kBpm]), std::memory_order_relaxed);
+        tempoBpmValue.store (static_cast<double> (paramValue (kBpm)), std::memory_order_relaxed);
 
         if (! state.sequence.empty())
             setSequence (Sequence::decode (juce::String (state.sequence)));
@@ -204,17 +204,19 @@ namespace spiral303
     //==============================================================================
     void ProcessorCore::syncCustomStateAudioThread()
     {
+        if (! sequenceDirty.load (std::memory_order_acquire) && ! gateDirty.load (std::memory_order_acquire))
+            return;
+
+        // Never waits: if the interface is writing right now, the next block takes it.
+        const std::unique_lock<std::mutex> lock (stateLock, std::try_to_lock);
+        if (! lock.owns_lock())
+            return;
+
         if (sequenceDirty.exchange (false, std::memory_order_acq_rel))
-        {
-            const std::lock_guard<std::mutex> lock (stateLock);
             sequenceAudio = sequenceCurrent;
-        }
 
         if (gateDirty.exchange (false, std::memory_order_acq_rel))
-        {
-            const std::lock_guard<std::mutex> lock (stateLock);
-            gateAudio = std::make_shared<GatePattern> (gateCurrent);
-        }
+            *gateAudio = gateCurrent;
     }
 
     Patch ProcessorCore::buildPatch (double rate, double tempo) const
@@ -278,7 +280,7 @@ namespace spiral303
         patch.midiMap = static_cast<int> (juce::jlimit (0.0f, 3.0f, paramValue (kMidiMap)));
 
         patch.sequence = &sequenceAudio;
-        patch.gate = (gateActive() && gateAudio != nullptr) ? gateAudio : nullptr;
+        patch.gate = gateActive() ? gateAudio : nullptr;
         return patch;
     }
 
@@ -332,18 +334,16 @@ namespace spiral303
             return;
 
         // The main thread's parameter changes land here, at the block boundary.
+        if (pendingDirty.exchange (false, std::memory_order_acq_rel))
         {
-            const std::lock_guard<std::mutex> lock (paramLock);
-            if (pendingDirty.exchange (false, std::memory_order_acq_rel))
-            {
-                for (int i = 0; i < kParamCount; ++i)
-                    values[i] = pendingValues[i];
-            }
+            for (int i = 0; i < kParamCount; ++i)
+                values[i].store (uiParamValue (i), std::memory_order_relaxed);
         }
 
         syncCustomStateAudioThread();
 
-        juce::AudioBuffer<float> buffer (numChannels, numSamples);
+        auto& buffer = workBuffer;
+        buffer.setSize (numChannels, numSamples, false, false, true);
         buffer.clear();
 
         const float gain = decibelsToGain (paramValue (kMasterGain));

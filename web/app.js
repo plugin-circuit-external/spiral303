@@ -443,6 +443,8 @@ window.addEventListener ('message', (event) => {
   } else if (message.t === 'presets') {
     bank.names = message.names || [];
     bank.credits = message.credits || [];
+  } else if (message.t === 'userPresets') {
+    try { pluginStore = JSON.parse (message.json) || {}; } catch (error) {}
   } else if (message.t === 'meter') {
     meter.peak = message.peak || 0;
     meter.rms = message.rms || 0;
@@ -2164,7 +2166,17 @@ function presetCaption () {
 
 const USER_STORE = 'spiral303.userPresets';
 
+// A frame without an origin has no storage: the bank then lives in the plugin,
+// which hands it back when the page opens again.
+let pluginStore = {};
+
+function hasStorage () {
+  try { return !! window.localStorage; } catch (error) { return false; }
+}
+
 function readUserStore () {
+  if (! hasStorage())
+    return { ...pluginStore };
   try {
     const raw = window.localStorage.getItem (USER_STORE);
     const parsed = raw ? JSON.parse (raw) : null;
@@ -2175,6 +2187,11 @@ function readUserStore () {
 }
 
 function writeUserStore (store) {
+  if (! hasStorage()) {
+    pluginStore = { ...store };
+    send ({ t: 'userPresets', json: JSON.stringify (store) });
+    return store;
+  }
   try { window.localStorage.setItem (USER_STORE, JSON.stringify (store)); } catch (error) {}
   return store;
 }
